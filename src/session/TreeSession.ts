@@ -3,6 +3,7 @@ import { Message } from "../message";
 import type { SessionData, TreeSessionData } from "./types";
 import type { TreeNode, TreeStructure } from "./structures";
 import { BaseSession } from './BaseSession';
+import { runFromSessionAccess } from "./runFromSessionAccess";
 export class TreeSession extends BaseSession {
     readonly type = "tree" as const;
     private tree = new Map<string, TreeNode>();
@@ -18,11 +19,36 @@ export class TreeSession extends BaseSession {
     get nodes(): readonly TreeNode[] {
         return immutable(copy([...this.tree.values()]));
     }
-    history(): Message[] {
-        const path: Message[] = [];
+    private *selectedNodes(): Generator<TreeNode> {
         for (let node = this.selected ? this.tree.get(this.selected) : undefined; node; node = node.parentId ? this.tree.get(node.parentId) : undefined)
-            path.push(this.messages.get(node.messageId)!);
-        return [this.system, ...path.reverse()];
+            yield node;
+    }
+    history(): Message[] {
+        return [this.system, ...Array.from(this.selectedNodes(), node => this.messages.get(node.messageId)!).reverse()];
+    }
+    [runFromSessionAccess]() {
+        return this.runFromAccess({
+            selection: () => ({ type: "tree", nodes: [...this.selectedNodes()].reverse() }),
+            isShared: messageId => {
+                let occurrences = 0;
+                for (const node of this.tree.values())
+                    if (node.messageId === messageId && ++occurrences > 1) return true;
+                return false;
+            },
+            fork: position => {
+                assert(position.type === "tree", "Expected a tree position");
+                this.select(position.nodeId);
+            },
+            append: message => this.append(message),
+            publish: draft => {
+                assert(draft instanceof TreeSession, "Expected a tree draft");
+                this.publishRunFrom(draft, () => {
+                    this.tree = draft.tree;
+                    this.roots = draft.roots;
+                    this.selected = draft.selected;
+                });
+            },
+        });
     }
     protected append(message: Message): Message {
         this.register(message);

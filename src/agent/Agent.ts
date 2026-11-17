@@ -4,7 +4,11 @@ import { Message, MessageContent, Role } from "../message";
 import { GenerationConfig, GenerationError, ChatProvider, ThinkingConfig } from "../provider";
 import { PromptBuilder, PromptContext, PromptBuildOptions } from "../prompt";
 import { AgentSession, ListSession, RunRecord, SessionConflictError, SessionLike, TokenUsage, TreeSession, prepareContinuation, ContinuationCommitOptions } from "../session";
+import { RunFromSession, type RunFromPosition } from "../session/runFromSession";
 import { ToolEvent, ToolExecutionError, ToolExecutor, ToolExecutorOptions, ToolKit, ToolOutcome } from "../tool";
+import { RunFromError, type RunFromOptions, type RunFromResult } from "./runFromOptions";
+import { executeRunFrom } from "./runFromRun";
+import { MemoryRunFromStore } from "./runFromStore";
 export interface AgentExecutionConfig {
     /** Maximum model steps; 0 means unlimited. Default: 10. */
     maxSteps?: number;
@@ -24,11 +28,23 @@ export interface RunOptions {
     /** Timeout for each model request in milliseconds; 0 means unlimited. Excludes tool/approval time. */
     requestTimeoutMs?: number;
 }
-export interface ContinueOptions extends RunOptions { targetMessageId?: string; instruction?: string; carryThinking?: boolean; }
+export interface ContinueOptions extends RunOptions {
+    targetMessageId?: string;
+    instruction?: string;
+    carryThinking?: boolean;
+    /** Saves the instruction as a User message and creates the reply after it. */
+    persistInstruction?: boolean;
+}
+export interface ResumeOptions extends RunOptions {
+    /** Saves the resume instruction as a User message before the next model request. */
+    persistInstruction?: boolean;
+}
 export type PreviewContextOptions = { kind?: "run" } | ({ kind: "continue" } & Pick<ContinueOptions, "targetMessageId" | "instruction" | "carryThinking">) | { kind: "resume" };
 export const TEMPORARY_PROMPT_TAG = "agent-engine:temporary";
 export const CONTINUATION_INSTRUCTION_TAG = "agent-engine:continue-instruction";
 export const CONTINUATION_THINKING_TAG = "agent-engine:continue-thinking";
+const continueInstruction = "Continue the previous response without repeating it.";
+const resumeInstruction = "Continue the interrupted task. Do not repeat completed tool operations.";
 export interface CommitContext {
     runId: string;
     stepId: string;
@@ -119,7 +135,8 @@ export class Agent<S extends SessionLike = SessionLike> {
     readonly toolExecutor: ToolExecutor;
     private events = new Events<AgentEvent>();
     private controller?: AbortController;
-    private last?: AgentResult;
+    private last?: { result: AgentResult; archived: boolean };
+    private runFromStore?: MemoryRunFromStore;
     constructor(private options: AgentOptions<S>) {
         assert(options.session || options.mode, "Supply a session or an explicit mode");
         assert(!(options.session && options.mode), "Session and mode are mutually exclusive");
@@ -139,7 +156,7 @@ export class Agent<S extends SessionLike = SessionLike> {
         return !!this.controller;
     }
     get lastRunState(): AgentResult | undefined {
-        return this.last;
+        return this.last?.result;
     }
     get pendingApprovals() {
         return this.toolExecutor.pendingApprovals;
@@ -180,6 +197,40 @@ export class Agent<S extends SessionLike = SessionLike> {
         this.idle();
         return this.execute("run", options);
     }
+    /** Starts at an input, reply, or stored execution checkpoint. */
+    async runFrom(options: RunFromOptions): Promise<RunFromResult> {
+        return this.executeFrom(options);
+    }
+    private async executeFrom(options: RunFromOptions, compatibility?: { legacyResumeRunId?: string }): Promise<RunFromResult> {
+        if (this.isRunning || this.session.isGenerating)
+            throw new RunFromError("session_busy", "Agent or session already has an active run");
+        const controller = new AbortController();
+        this.controller = controller;
+        const settled = () => {
+            if (this.controller === controller) this.controller = undefined;
+        };
+        try {
+            return await executeRunFrom({
+                session: this.session, generator: this.generator, promptBuilder: this.promptBuilder,
+                toolExecutor: this.toolExecutor, hooks: this.options.hooks,
+                execution: this.options.execution, requestTimeoutMs: this.options.requestTimeoutMs, thinking: this.options.thinking,
+                controller, settled, legacyResumeRunId: compatibility?.legacyResumeRunId,
+                notify: event => {
+                    if (compatibility && event.type === "runFinished" && event.result)
+                        this.last = { result: event.result, archived: true };
+                    return this.notify(event);
+                },
+            }, options, options?.store ?? (this.runFromStore ??= new MemoryRunFromStore()));
+        } catch (error) {
+            if (compatibility && error instanceof RunFromError && error.result) {
+                const cause = error.code === "abort" || error.code === "timeout" ? error.cause ?? error : error;
+                throw new AgentRunError(error.result, cause);
+            }
+            throw error;
+        } finally {
+            settled();
+        }
+    }
     private continuationTarget(options: Pick<ContinueOptions, "targetMessageId">): Message {
         const history = this.session.history();
         const target = options.targetMessageId ? this.session.getMessage(options.targetMessageId) : [...history].reverse().find(m => m.role === Role.Assistant);
@@ -190,12 +241,40 @@ export class Agent<S extends SessionLike = SessionLike> {
     async continue(options: ContinueOptions = {}): Promise<AgentResult> {
         this.idle();
         const target = this.continuationTarget(options);
-        return this.execute("continue", options, target, options.instruction ?? "Continue the previous response without repeating it.", options.carryThinking !== false);
+        const instruction = options.instruction ?? continueInstruction;
+        if (options.persistInstruction && instruction) {
+            if (!(this.session instanceof TreeSession || this.session instanceof ListSession))
+                throw new RunFromError("unsupported_session", "Persisting the instruction requires a built-in session");
+            const path = RunFromSession.open(this.session);
+            let position: RunFromPosition | undefined;
+            try {
+                position = path.snapshot().position;
+            } finally {
+                path.close();
+            }
+            assert(position, "Continuation requires a selected reply position");
+            return this.executeFrom({
+                ...options, from: { kind: "reply", position },
+                context: { instruction, persistInstruction: true, replayThinking: options.carryThinking === false ? false : { scope: "reply", role: "assistant" } },
+            }, {});
+        }
+        return this.execute("continue", options, target, instruction, options.carryThinking !== false);
     }
-    async resume(options: RunOptions = {}): Promise<AgentResult> {
+    private resumableRun() {
+        const last = this.last;
+        assert(last && last.result.status !== "completed" && last.result.stopReason !== "conflict", "No resumable in-process run");
+        return last;
+    }
+    async resume(options: ResumeOptions = {}): Promise<AgentResult> {
         this.idle();
-        assert(this.last && this.last.status !== "completed" && this.last.stopReason !== "conflict", "No resumable in-process run");
-        return this.execute("resume", options, undefined, "Continue the interrupted task. Do not repeat completed tool operations.", false, this.last.runId);
+        const { result: { runId }, archived } = this.resumableRun();
+        if (archived || options.persistInstruction) {
+            return this.executeFrom({
+                ...options, from: { kind: "run", runId },
+                context: { persistInstruction: options.persistInstruction, instruction: archived ? undefined : resumeInstruction },
+            }, { legacyResumeRunId: archived ? undefined : runId });
+        }
+        return this.execute("resume", options, undefined, resumeInstruction, false, runId);
     }
     private promptInput(history: Message[], kind: RunRecord["kind"], target?: Message, instruction?: string, carryThinking = false): { messages: Message[]; options: PromptBuildOptions } {
         const messages = [...history]; const sources: NonNullable<PromptBuildOptions["sources"]>[number][] = [];
@@ -212,8 +291,8 @@ export class Agent<S extends SessionLike = SessionLike> {
     async previewContext(options: PreviewContextOptions = {}): Promise<PromptContext> {
         const kind = options.kind ?? "run";
         const target = options.kind === "continue" ? this.continuationTarget(options) : undefined;
-        if (kind === "resume") assert(this.last && this.last.status !== "completed" && this.last.stopReason !== "conflict", "No resumable in-process run");
-        const instruction = options.kind === "continue" ? options.instruction ?? "Continue the previous response without repeating it." : kind === "resume" ? "Continue the interrupted task. Do not repeat completed tool operations." : undefined;
+        if (kind === "resume") this.resumableRun();
+        const instruction = options.kind === "continue" ? options.instruction ?? continueInstruction : kind === "resume" ? resumeInstruction : undefined;
         const input = this.promptInput(this.session.history(), kind, target, instruction, options.kind === "continue" && options.carryThinking !== false);
         return this.promptBuilder.preview(input.messages, input.options);
     }
@@ -417,7 +496,7 @@ export class Agent<S extends SessionLike = SessionLike> {
             options.signal?.removeEventListener("abort", externalAbort);
             this.controller = undefined;
         }
-        this.last = result!;
+        this.last = { result: result!, archived: false };
         trace.updateRun(run.id, { status: result!.status, stopReason: result!.stopReason });
         await this.notify({ type: "runFinished", runId: run.id, result: result! });
         try {

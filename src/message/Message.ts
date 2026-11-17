@@ -1,4 +1,4 @@
-import { assert, assertJson, copy, id, immutable } from "../core/data";
+import { applyMessageSnapshot, assert, assertJson, copy, id, immutable } from "../core/data";
 export { Role } from "./Role";
 import { Role } from "./Role";
 import type { MessagePart as ProtocolPart } from "./MessagePart";
@@ -209,6 +209,17 @@ export class Message {
     snapshot(): Message {
         return Message.fromJSON(this.toJSON());
     }
+    /** Publish a validated draft while retaining the live object's subscribers. */
+    [applyMessageSnapshot](draft: Message): () => void {
+        assert(this.id === draft.id && this.role === draft.role, "Cannot replace a message's identity or role");
+        this.version = draft.version;
+        this.requestVersion = draft.requestVersion;
+        this.content = draft.content;
+        this.meta = draft.meta;
+        this.labels = draft.labels;
+        this.requestKeys = new Set(draft.requestKeys);
+        return () => this.notifyChange();
+    }
     clone(): Message {
         return new Message(this.role, this.content, this.meta, { id: id("msg"), tags: this.labels, requestMetadataKeys: [...this.requestKeys] });
     }
@@ -242,8 +253,11 @@ export class Message {
     private changed(affectsRequest = false): this {
         this.version++;
         if (affectsRequest) this.requestVersion++;
+        this.notifyChange();
+        return this;
+    }
+    private notifyChange(): void {
         for (const observer of [...this.observers])
             observer({ message: this, revision: this.version });
-        return this;
     }
 }

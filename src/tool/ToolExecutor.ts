@@ -3,6 +3,7 @@ import { Message, ToolCallPart } from "../message";
 import type { ToolExecutionRecord } from "../session/trace";
 import { Tool, ToolArgumentsError, ToolContext } from './Tool';
 import { ToolKit } from './ToolKit';
+import { runFromToolAccess, ToolOutcomeUnknown, type RunFromToolAccess } from "./runFromToolAccess";
 export class ToolExecutionError extends Error {
     readonly code = "TOOL_EXECUTION";
     constructor(message: string, readonly record: ToolExecutionRecord, readonly cause?: unknown) {
@@ -90,29 +91,7 @@ export class ToolExecutor {
         try {
             context.signal?.throwIfAborted();
             context.assertCanExecute?.();
-            const tool: Tool<any> | undefined = this.toolkit.get(call.name);
-            assert(tool && this.toolkit.isEnabled(call.name), `Unavailable tool: ${call.name}`);
-            let args: unknown;
-            try {
-                args = call.arguments.trim() ? JSON.parse(call.arguments) : {};
-            }
-            catch {
-                throw new ToolArgumentsError("Tool arguments are not valid JSON");
-            }
-            const validated = tool.validate(args);
-            record.arguments = copy(validated);
-            const request: ApprovalRequest = { approvalId: id("approval"), toolExecutionId: record.id, toolCallId: call.toolCallId, name: call.name, arguments: copy(validated), runId: context.runId, stepId: context.stepId };
-            const decision = typeof this.options.approval === "function" ? await abortable(Promise.resolve(this.options.approval(request)), context.signal) : this.options.approval === "manual" || tool.requiresApproval ? "ask" : "allow";
-            const action = typeof decision === "string" ? decision : decision.action;
-            let accepted: {
-                approved: boolean;
-                reason?: string;
-            } = { approved: action === "allow", reason: typeof decision === "object" ? decision.reason : undefined };
-            if (action === "ask") {
-                record.status = "awaitingApproval";
-                await update();
-                accepted = await this.wait(request, context.signal);
-            }
+            const { tool, validated, accepted } = await this.prepare(call, record, context.signal, update);
             if (!accepted.approved) {
                 record.status = "rejected";
                 record.error = accepted.reason ?? "Tool execution denied";
@@ -151,7 +130,92 @@ export class ToolExecutor {
             return { message, record: copy(record) };
         }
     }
-    private async wait(request: ApprovalRequest, signal?: AbortSignal): Promise<{
+    [runFromToolAccess](): RunFromToolAccess {
+        const emit: RunFromToolAccess["emit"] = async (event, signal, forward) => {
+            await Promise.allSettled([
+                abortable(this.events.emit(copy(event)), signal),
+                abortable(forward(event), signal),
+            ]);
+        };
+        return { emit, execute: (call, context) => this.executeRunFrom(call, context, emit) };
+    }
+    private async executeRunFrom(call: ToolCallPart, context: Parameters<RunFromToolAccess["execute"]>[1], emit: RunFromToolAccess["emit"]): Promise<ToolOutcome> {
+        const record: ToolExecutionRecord = { id: context.executionId, runId: context.runId, stepId: context.stepId,
+            toolCallId: call.toolCallId, name: call.name, arguments: {}, status: "running" };
+        const guard = () => {
+            context.startSignal.throwIfAborted();
+            context.assertCanStart();
+        };
+        const finish = (status: "completed" | "failed" | "rejected", result: unknown, error?: string): ToolOutcome => {
+            const message = Message.tool(call.toolCallId, result, call.name);
+            return { message, record: { ...record, status, error, resultMessageId: message.id } };
+        };
+        guard();
+        let prepared: Awaited<ReturnType<ToolExecutor["prepare"]>>;
+        try {
+            prepared = await this.prepare(call, record, context.startSignal, async () => {
+                void emit({ type: "toolUpdated", record: copy(record) }, context.startSignal, context.onEvent);
+            }, event => emit(event, context.startSignal, context.onEvent));
+        } catch (error) {
+            guard();
+            const reason = errorOf(error).message;
+            return finish("failed", { error: reason }, reason);
+        }
+        guard();
+        const { tool, validated, accepted } = prepared;
+        if (!accepted.approved) {
+            const reason = accepted.reason ?? "Tool execution denied";
+            return finish("rejected", { error: reason, rejected: true }, reason);
+        }
+
+        record.status = "running";
+        const verifyTool = () => {
+            guard();
+            assert(this.toolkit.get(call.name) === tool && this.toolkit.isEnabled(call.name), `Tool changed before execution: ${call.name}`);
+        };
+        verifyTool();
+        await context.beforeStart();
+        await emit({ type: "toolUpdated", record: copy(record) }, context.startSignal, context.onEvent);
+        verifyTool();
+        await context.confirmLease();
+        verifyTool();
+        const toolContext: ToolContext = { signal: context.signal, runId: record.runId, stepId: record.stepId,
+            toolExecutionId: record.id, toolCallId: record.toolCallId, throwIfAborted: () => context.signal.throwIfAborted() };
+        try {
+            const value = await abortable(Promise.resolve(tool.execute(validated, toolContext)), context.signal);
+            return finish("completed", value);
+        } catch (error) {
+            throw new ToolOutcomeUnknown(error, copy(record));
+        }
+    }
+    private async prepare(
+        call: ToolCallPart, record: ToolExecutionRecord, signal: AbortSignal | undefined, update: () => Promise<void>,
+        announce?: (event: ToolEvent) => Promise<void>,
+    ) {
+        const tool: Tool<any> | undefined = this.toolkit.get(call.name);
+        assert(tool && this.toolkit.isEnabled(call.name), `Unavailable tool: ${call.name}`);
+        let args: unknown;
+        try {
+            args = call.arguments.trim() ? JSON.parse(call.arguments) : {};
+        } catch {
+            throw new ToolArgumentsError("Tool arguments are not valid JSON");
+        }
+        const validated = tool.validate(args);
+        record.arguments = copy(validated);
+        const request: ApprovalRequest = { approvalId: id("approval"), toolExecutionId: record.id, toolCallId: call.toolCallId,
+            name: call.name, arguments: copy(validated), runId: record.runId, stepId: record.stepId };
+        const decision = typeof this.options.approval === "function" ? await abortable(Promise.resolve(this.options.approval(request)), signal)
+            : this.options.approval === "manual" || tool.requiresApproval ? "ask" : "allow";
+        const action = typeof decision === "string" ? decision : decision.action;
+        let accepted: { approved: boolean; reason?: string } = { approved: action === "allow", reason: typeof decision === "object" ? decision.reason : undefined };
+        if (action === "ask") {
+            record.status = "awaitingApproval";
+            await update();
+            accepted = await this.wait(request, signal, announce);
+        }
+        return { tool, validated, accepted };
+    }
+    private async wait(request: ApprovalRequest, signal?: AbortSignal, announce?: (event: ToolEvent) => Promise<void>): Promise<{
         approved: boolean;
         reason?: string;
     }> {
@@ -165,7 +229,9 @@ export class ToolExecutor {
                 timer = setTimeout(() => resolve({ approved: false, reason: "Approval timed out" }), this.options.approvalTimeoutMs);
         });
         try {
-            await this.events.emit({ type: "approvalRequired", request: copy(request) });
+            const event = { type: "approvalRequired" as const, request: copy(request) };
+            if (announce) void announce(event);
+            else await this.events.emit(event);
             return await abortable(promise, signal);
         }
         finally {

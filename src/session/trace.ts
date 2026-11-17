@@ -1,4 +1,5 @@
 import { assert, copy, id, immutable } from "../core/data";
+import { appendRunFromTurnInput, applyRunFromTrace } from "./runFromSessionAccess";
 export interface TokenUsage {
     inputTokens: number;
     outputTokens: number;
@@ -58,6 +59,15 @@ export interface TraceData {
 }
 export class ExecutionTrace {
     private data: TraceData = { turns: [], runs: [], steps: [], tools: [], contributions: [] };
+    [applyRunFromTrace](draft: ExecutionTrace): void {
+        this.data = draft.data;
+    }
+    [appendRunFromTurnInput](turnId: string, messageId: string): TurnRecord {
+        const turn = this.data.turns.find(item => item.id === turnId);
+        assert(turn && !turn.inputMessageIds.includes(messageId), "Invalid runFrom turn input");
+        turn.inputMessageIds.push(messageId);
+        return copy(turn);
+    }
     get records(): Readonly<TraceData> {
         return immutable(copy(this.data));
     }

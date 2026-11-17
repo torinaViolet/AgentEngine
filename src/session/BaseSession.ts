@@ -1,9 +1,10 @@
-import { assert, assertJson, copy, id, immutable } from "../core/data";
+import { applyMessageSnapshot, assert, assertJson, canonicalJson, copy, id, immutable } from "../core/data";
 import { Message, MessageContent, Role } from "../message";
 import { ExecutionTrace } from "./trace";
 import { SessionData, SessionLike, SessionConflictError, ContinuationCommitOptions } from "./types";
 import { prepareContinuation, rebaseContinuationDraft } from "./continuation";
 import { SessionQuery } from './SessionQuery';
+import { applyRunFromTrace, type RunFromSessionAccess } from "./runFromSessionAccess";
 export abstract class BaseSession implements SessionLike {
     readonly id: string;
     title?: string;
@@ -20,6 +21,7 @@ export abstract class BaseSession implements SessionLike {
         structure: number;
         versions: Map<string, number>;
     };
+    private runFromOwner?: object;
     constructor(systemPrompt = "", sessionId = id("session")) {
         assert(typeof sessionId === "string" && sessionId, "Invalid session identity");
         this.id = sessionId;
@@ -30,7 +32,7 @@ export abstract class BaseSession implements SessionLike {
         return this.turnId;
     }
     get isGenerating(): boolean {
-        return !!this.lease;
+        return !!(this.lease || this.runFromOwner);
     }
     get metadata(): Readonly<Record<string, unknown>> { return this.meta; }
     setMeta(key: string, value: unknown): this { assertJson(value); this.meta = immutable(copy({ ...this.meta, [key]: value })); return this; }
@@ -80,8 +82,41 @@ export abstract class BaseSession implements SessionLike {
         this.turnId = [...this.trace.records.turns].reverse().find(t => t.inputMessageIds.some(m => ids.has(m)))?.id;
     }
     beginGeneration(): void {
-        assert(!this.lease, "Session already has an active generation");
+        assert(!this.lease && !this.runFromOwner, "Session already has an active generation");
         this.lease = { structure: this.structureVersion, versions: new Map(this.history().map(m => [m.id, m.requestRevision])) };
+    }
+    protected runFromAccess(actions: Omit<RunFromSessionAccess, "system" | "acquire">): RunFromSessionAccess {
+        return {
+            ...actions,
+            system: this.system,
+            acquire: () => {
+                assert(!this.lease && !this.runFromOwner, "Session already has an active generation");
+                const owner = {};
+                this.runFromOwner = owner;
+                return () => {
+                    if (this.runFromOwner === owner) this.runFromOwner = undefined;
+                };
+            },
+        };
+    }
+    protected publishRunFrom(draft: BaseSession, publishStructure: () => void): void {
+        assert(this.runFromOwner && draft.id === this.id && draft.system.id === this.system.id, "Invalid runFrom publication");
+        for (const message of this.messages.values())
+            assert(draft.getMessage(message.id)?.role === message.role, "A runFrom publication must preserve existing messages");
+        const notifications: (() => void)[] = [];
+        for (const message of draft.messages.values()) {
+            const current = this.getMessage(message.id);
+            if (!current) this.register(message.snapshot());
+            else if (canonicalJson(current.toJSON()) !== canonicalJson(message.toJSON()))
+                notifications.push(current[applyMessageSnapshot](message));
+        }
+        publishStructure();
+        this.structureVersion++;
+        this.trace[applyRunFromTrace](draft.trace);
+        this.title = draft.title;
+        this.meta = draft.meta;
+        this.turnId = draft.turnId;
+        for (const notify of notifications) notify();
     }
     assertGenerationUnchanged(): void {
         assert(this.lease, "No active generation");

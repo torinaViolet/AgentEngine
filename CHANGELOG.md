@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.1.0 - 2026-11-17
+
+- Add `Agent.runFrom()` to start from user input, continue a selected reply, or resume an archived run. Configure prompt context, replay thinking from a reply or turn, and choose where to write each response.
+- Save Session v3 data and recovery points atomically under a versioned `RunFromStore` contract with revisions, leases, and write IDs. Use `MemoryRunFromStore` within an Agent or provide a persistent adapter for process recovery.
+- Journal tool starts and results with stable execution IDs. Resume pending approvals, reuse settled results, and use `toolResolutions` to record verified outcomes or retry with the original idempotency key. Tool results follow the original call order and execution path.
+- Offer `persistInstruction` in `runFrom()` context, `continue()`, and `resume()`. Save the instruction as a User message before the model request and reuse it when resuming at that message.
+- Add API examples and cross-process tests for interrupted model requests, partial tool batches, branch changes, expired leases, and lost write acknowledgements. The release suite passes 508 tests, with one opt-in live API test skipped. Browser and package export checks pass.
+
 ## 3.0.3 - 2026-10-28
 
 - OpenAIProvider / OpenAICompatibleProvider now default to `streamCompletion: "compatible"`, accepting an explicit `[DONE]` after a valid assistant response when a relay omits `finish_reason`. Missing reasons stay undefined; explicit reasons, including length limits, remain unchanged. Use `streamCompletion: "strict"` to retain the 3.0.2 requirement. Other protocols still require their native completion events.

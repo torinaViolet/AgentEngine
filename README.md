@@ -1,11 +1,11 @@
-# AgentEngine 3.0
+# AgentEngine 3.1
 
 AgentEngine 是一个模块化的 TypeScript Agent 框架。Message 负责内容，Session 负责组织，PromptBuilder 负责临时上下文，Generator 负责一次模型请求，ToolExecutor 负责审批与执行，Agent 负责持续的工具循环和会话维护。
 
 3.0 根入口使用新的 API。原 2.x 实现保留在 `@notic/agent-engine/legacy`，详见 [迁移说明](./docs/MIGRATION-3.0.md)。
 
 ```sh
-npm install @notic/agent-engine@^3.0.0
+npm install @notic/agent-engine@^3.1.0
 ```
 
 ```ts
@@ -80,7 +80,8 @@ OpenAI 兼容流默认接受有效助手响应后的 `[DONE]`，兼容省略 fin
 
 ## 文档与验证
 
-- [3.0 API 与使用示例](./docs/API.md)
+- [API 与使用示例](./docs/API.md)
+- [runFrom 中断接续与存档示例](./docs/API.md#runfrom)
 - [Provider 继承与多媒体](./docs/MULTIMEDIA-3.0.md)
 - [CE 反馈落实与接入契约](./docs/CE-FEEDBACK-3.0.md)
 - [3.0.2 缺陷修补与验证](./docs/FIXES-3.0.2.md)

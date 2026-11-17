@@ -3,6 +3,8 @@ import { Message, Role } from "../message";
 import type { SessionData, ListSessionData, AgentSessionData, ContinuationCommitOptions } from "./types";
 import type { ListCandidate, ListRow, ListStructure } from "./structures";
 import { BaseSession } from './BaseSession';
+import { runFromSessionAccess, type RunFromPosition } from "./runFromSessionAccess";
+import { SessionConflictError } from "./types";
 export class ListSession extends BaseSession {
     readonly type: "list" | "agent" = "list";
     readonly candidateUnit: "sequence" | "turn";
@@ -30,6 +32,59 @@ export class ListSession extends BaseSession {
     }
     private selected(row: ListRow): ListCandidate {
         return row.candidates.find(c => c.id === row.selectedCandidateId)!;
+    }
+    private runFromCandidate(position: RunFromPosition) {
+        if (position.type !== this.type) throw new SessionConflictError();
+        const row = this.items.find(item => item.id === position.rowId);
+        if (!row || row.selectedCandidateId !== position.candidateId) throw new SessionConflictError();
+        const candidate = this.selected(row);
+        if (candidate.messageIds[position.messageIndex] !== position.messageId) throw new SessionConflictError();
+        return { row, candidate };
+    }
+    [runFromSessionAccess]() {
+        return this.runFromAccess({
+            selection: () => {
+                if (this.regeneration !== null) throw new SessionConflictError();
+                const rows = this.items.map(row => {
+                    const selected = this.selected(row);
+                    return { rowId: row.id, candidateId: selected.id, messageIds: selected.messageIds };
+                });
+                return { type: this.type, rows };
+            },
+            isShared: messageId => {
+                let occurrences = 0;
+                for (const row of this.items) for (const candidate of row.candidates) for (const key of candidate.messageIds)
+                    if (key === messageId && ++occurrences > 1) return true;
+                return false;
+            },
+            fork: position => {
+                assert(position.type !== "tree", "Expected a list position");
+                const { row, candidate } = this.runFromCandidate(position);
+                const fork = {
+                    ...candidate,
+                    id: id("candidate"),
+                    messageIds: candidate.messageIds.slice(0, position.messageIndex + 1),
+                };
+                row.candidates.push(fork);
+                row.selectedCandidateId = fork.id;
+                this.structureVersion++;
+            },
+            append: (message, position) => {
+                if (!position) {
+                    this.append(message);
+                    return;
+                }
+                const { candidate } = this.runFromCandidate(position);
+                this.register(message);
+                candidate.messageIds.push(message.id);
+                this.structureVersion++;
+            },
+            publish: draft => {
+                assert(draft instanceof ListSession && draft.type === this.type && draft.candidateUnit === this.candidateUnit,
+                    "Expected a matching list draft");
+                this.publishRunFrom(draft, () => { this.items = draft.items; });
+            },
+        });
     }
     /** Hash the exact existing JSON representation incrementally, preserving 3.0 context values. */
     private *prefixes(): Generator<string> {

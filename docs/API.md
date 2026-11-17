@@ -1,4 +1,4 @@
-# AgentEngine 3.0 API
+# AgentEngine 3.1 API
 
 本文对应当前运行时代码。根入口及 /agent、/message、/session、/prompt、/provider、/generator、/tool 子入口提供新 API。历史方案保留在设计记录；迁移见 [MIGRATION-3.0.md](./MIGRATION-3.0.md)。
 
@@ -210,12 +210,13 @@ const result = await agent.chat("完成任务");
 | --- | --- |
 | chat(input,options?) | 添加 User，开始交互，自动执行模型/工具循环 |
 | run(options?) | 从已准备历史执行，不添加用户消息 |
-| continue(options?) | 扩展最后选中 Assistant，支持 targetMessageId/instruction/carryThinking |
-| resume(options?) | 接续本实例上一失败/中断运行，新 Run 关联同一 Turn 和 resumedFrom |
+| continue(options?) | 扩展最后选中 Assistant，支持 targetMessageId、instruction、carryThinking 和 persistInstruction |
+| resume(options?) | 接续本实例上一失败或中断的运行，支持 persistInstruction，新 Run 关联原 Turn 和 resumedFrom |
+| runFrom(options) | 从新输入、指定回复或已存档的运行位置开始执行 |
 | abort(reason?) | 取消当前运行 |
 | previewContext(options?) | 无消耗预览 run、continue 或 resume 请求上下文 |
 
-options 支持 signal、stream、generation、execution、thinking、requestTimeoutMs。execution.maxSteps 默认 10，3.0.1 起 0 表示不限轮数；负数、非整数和非有限值无效。execution.timeoutMs 覆盖整次运行的模型、工具和审批等待，0 或不设置表示不限时。工具默认 sequential，也可 parallel，与 toolErrorPolicy 独立。return 将异常回传模型；pause/throw 保存失败工具结果后结束，应用决定是否 resume。审批拒绝是工具结果。
+`chat()`、`run()`、`continue()` 和 `resume()` 的 options 支持 signal、stream、generation、execution、thinking、requestTimeoutMs。execution.maxSteps 默认 10，3.0.1 起 0 表示不限轮数；负数、非整数和非有限值无效。execution.timeoutMs 覆盖整次运行的模型、工具和审批等待，0 或不设置表示不限时。工具默认 sequential，也可 parallel，与 toolErrorPolicy 独立。return 将异常回传模型；pause/throw 保存失败工具结果后结束，应用决定是否 resume。审批拒绝是工具结果。
 
 `execution.lengthPolicy`（3.0.2）可为 `"error"`（默认，沿用原行为）或 `"complete"`。complete 允许没有工具调用的 length 回复正常结束，结果 status=completed、stopReason=length，afterCommit/afterRun 与 lastRunState 一致；续写同样适用。包含工具调用的截断回复始终失败，不执行工具。单次执行配置可覆盖 Agent 默认值，例如 `await agent.continue({execution:{lengthPolicy:"complete"}})`。CE 希望保持 2.x 截断行为时，应显式设置这个选项。
 
@@ -231,6 +232,22 @@ AgentResult 包含 runId/turnId?/status/stopReason/message?/usage/error?/unappli
 
 导入 Session 恢复数据，不恢复进程运行、等待审批或 exactly-once 工具现场。新 Agent 不能 resume 另一实例运行，可显式 run 已导入上下文。
 
+### 保存续写指令
+
+`continue()` 和 `resume()` 的 `persistInstruction` 默认关闭。对内置会话开启后，两个入口使用 `runFrom()` 的执行流程，在首个新模型请求前把指令保存为 User 消息。`continue()` 会在该指令之后创建 Assistant 回复。`instruction: ""` 关闭本次指令，续写按原位追加。开启保存的运行仍可通过 `lastRunState` 查看，运行开始后的错误由 `AgentRunError` 携带结果。
+
+```ts
+await agent.continue({
+  instruction: "继续给出一个例子。",
+  persistInstruction: true,
+});
+
+// 在同一个 Agent 中接手一次可恢复的失败或中断。
+await agent.resume({ persistInstruction: true });
+```
+
+中断的旧运行首次用该选项接手时，从原 Turn 的选中历史开始建立恢复记录。后续 `resume()` 沿用此运行的恢复点，先结算遗留工具批次，再请求模型。如果恢复点已经停在保存的指令上，直接复用该消息。
+
 ### 生命周期与业务保存
 
 hooks.beforeRequest(context,identity) 修改请求副本；beforeCommit(message,commitContext) 修改或返回替代生成 Message；afterCommit(actualMessage,commitContext) 在内存提交后执行；afterRun(result) 在运行结算后执行。hook 可异步，内存提交与业务数据库保存分别处理。
@@ -240,6 +257,99 @@ hooks.beforeRequest(context,identity) 修改请求副本；beforeCommit(message,
 续写时 beforeCommit 的 context 带 operation=append、targetMessageId 和隔离的 targetMessage 快照。然后 `beforeAppend(draft,context)` 收到默认合并后的目标草稿，context.targetMessage / generatedMessage 都是隔离快照；可以编辑草稿或返回保留目标 ID/role 的替代 Message。草稿在钩子成功、身份/协议与租约检查通过后才提交，失败不写入目标。异步等待期间其他业务 metadata/tags 的无关修改会保留；同一个键由钩子显式覆盖或删除时按钩子决定。续写取消后保留部分输出也走这个合并点。
 
 afterCommit 失败保留已提交内容，停止后续执行；afterRun 失败用 AgentRunError 携带原结果，运行状态仍表示实际执行事实。Agent 通知事件包含 Generator、Executor 事件，以及 runStarted/messageCommitted/runFinished。messageCommitted.message 为提交快照。普通通知异常交给 onHandlerError，不用于转换；显示、保存、发送的内容可以不同。
+
+### `runFrom()`
+
+`Agent.runFrom(options: RunFromOptions): Promise<RunFromResult>` 支持 `TreeSession`、`ListSession` 和 `AgentSession`。本次执行的位置、上下文和写回方式由 `from`、`context` 和 `commit` 决定。
+
+| `from.kind` | 起点和默认行为 |
+| --- | --- |
+| `input` | 在当前路径追加 User 消息，创建 Turn 和回复 |
+| `reply` | 从指定 Assistant 回复接写。首步把新增内容合并到该回复，历史思考以临时 Assistant 文本回传。显式 `fork: true` 时在新分支创建回复 |
+| `run` | 用 `runId` 找到该任务的最新恢复点。先处理遗留工具批次，再创建新模型回复。可用 `afterStepId` 定位到某个已完成步骤及其结算后的工具历史 |
+
+树位置由 `nodeId` 指定。列表和 Agent 会话的位置需要行 ID、候选 ID、消息 ID 和从 0 开始的 `messageIndex`。接续时核对当前选中路径、消息位置和请求版本。更早的位置需显式分支，若切点之后已有工具活动，返回 `later_tool_activity`。
+
+`context.instruction` 和 `replayThinking` 构造首个新模型请求的临时消息。`replayThinking` 可选 `reply` 或 `turn` 范围及 `assistant` 或 `user` 角色。`context.build` 每步收到历史副本、思考块、请求草稿和 `stepIndex`。`commit` 可为静态决定或回调。静态决定用于首个新步骤，后续创建新消息。回调用 `currentEnd` 核对写入位置，并可按 `partial` 处理保留片段。
+
+设置 `context.persistInstruction: true` 会在首次新模型请求前把继续指令保存为当前路径的一条 User 消息。有遗留工具批次时，先把工具结果写入历史，再保存指令。思考回传仍是临时上下文，空字符串关闭本次指令。若恢复点停在已保存的指令上，接手时会复用该消息。保存后会话末尾为 User，所以 `reply` 默认创建新回复。自定义提交可通过 `commit({ currentEnd })` 确认写入位置并返回 `create`。
+
+```ts
+import type { Agent, RunFromPosition, RunFromStore } from "@notic/agent-engine";
+
+export function startTask(agent: Agent, input: string, store?: RunFromStore) {
+  return agent.runFrom({ from: { kind: "input", input }, store });
+}
+
+export function finishReply(agent: Agent, nodeId: string, persistInstruction = false, store?: RunFromStore) {
+  const position: RunFromPosition = { type: "tree", nodeId };
+  return agent.runFrom({
+    from: { kind: "reply", position },
+    store,
+    context: { persistInstruction, replayThinking: { scope: "reply", role: "user" } },
+  });
+}
+```
+
+**跨进程接手**
+
+默认存档随 Agent 实例保存在内存中。需要在应用重启后接手时，从首次调用起传入持久化 `RunFromStore`。可以在收到 `runStarted` 后保存 `session.id` 和 `runId`，也可以通过 `store.read(sessionId)` 读取存档中的任务链。
+
+```ts
+import { Agent, restoreRunFromSaveData } from "@notic/agent-engine/agent";
+import type { RunFromStore, RunFromToolResolution } from "@notic/agent-engine/agent";
+import type { ChatProvider, ToolKit } from "@notic/agent-engine";
+
+export async function resumeTask(
+  store: RunFromStore,
+  sessionId: string,
+  runId: string,
+  provider: ChatProvider,
+  model: string,
+  toolkit: ToolKit,
+  toolResolutions?: readonly RunFromToolResolution[],
+) {
+  const saved = await store.read(sessionId);
+  if (!saved) throw new Error("任务存档不存在");
+  const { session } = restoreRunFromSaveData(saved.data, sessionId);
+  const agent = new Agent({ session, provider, model, toolkit });
+  return agent.runFrom({
+    from: { kind: "run", runId },
+    store,
+    toolResolutions,
+    context: { replayThinking: { scope: "turn", role: "user" } },
+    commit: ({ currentEnd }) => ({ mode: "create", at: currentEnd }),
+  });
+}
+```
+
+存档中的 `model` 表示可以发起新模型请求，`tools` 表示需要先处理工具批次，`closed` 表示运行已完成。新进程重新装配工具、审批、Provider 和业务回调。从存档恢复时，`RunFromResult.recovery` 给出最新确认的位置。错误通过 `RunFromError.code` 区分。仍被占用的存档返回 `session_busy`，分支或请求不一致返回 `session_conflict`，已完成任务返回 `recovery_closed`。单独读取和校验存档时，`restoreRunFromSaveData()` 会对无效数据抛出 `InvalidRunFromRecoveryError`。
+
+**工具结果补录与重试**
+
+接手批次时，已结算结果会复用，待执行调用使用当前工具和审批。租约过期后，存档中仍为 `started` 的调用按未知结果处理。`tool_outcome_unknown` 的 `error.tools` 给出对应的执行 ID。应用为每个未知调用提供决定后，批次才能推进。对尚未调用工具时发现的确定失败，`toolErrorPolicy` 默认把结果发给模型，`pause` 或 `throw` 会暂停本批并保留待执行调用。
+
+```ts
+import type { JsonValue, RunFromToolResolution, SettledToolStatus } from "@notic/agent-engine";
+
+export function toolDecisions(
+  confirmedId: string,
+  status: SettledToolStatus,
+  receipt: JsonValue,
+  idempotentId: string,
+): RunFromToolResolution[] {
+  return [
+    { executionId: confirmedId, action: "record", status, value: receipt },
+    { executionId: idempotentId, action: "retry" },
+  ];
+}
+```
+
+`record` 接受查证后的 `completed`、`failed` 或 `rejected` 结果。`retry` 沿用原 `ToolContext.toolExecutionId`，由工具把它作为外部服务的幂等键。所有结果确认后按原顺序写回调用所在路径，并保留工具最初所属的 Run 和 Step。
+
+应用实现的 `RunFromStore` 以 `RunFromStoreWrite` 一次提交会话、追踪记录和恢复点。`acquire` 核对预期修订号并取得租约，首次写入的 `expectedRevision` 为 `null`。`renew` 和 `write` 校验有效的租约令牌，`write` 同时核对修订号。存档返回 `revision` 和最近的 `lastWriteId`，供写入响应丢失时读回确认。在同一有效租约中，应用可以用相同的 `writeId` 和数据确认最近一次写入。`release` 只释放匹配令牌的租约。`RunFromStoreErrorCode` 区分版本冲突、租约占用、租约失效和写入 ID 冲突。
+
+公开类型和存档帮助函数可从包根或 `@notic/agent-engine/agent` 导入。完整字段、原子事务约定和分支规则见 [runFrom 设计](./RUN-FROM-DESIGN.md)。
 
 ## PromptBuilder：独立临时上下文
 

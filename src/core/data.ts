@@ -2,6 +2,14 @@
 export function copy<T>(value: T): T {
     return structuredClone(value);
 }
+export function canonicalJson(value: unknown): string {
+    return JSON.stringify(value, (_key, item: unknown) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+        const record = item as Record<string, unknown>;
+        return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+    });
+}
+export const applyMessageSnapshot = Symbol("applyMessageSnapshot");
 export function immutable<T>(value: T, seen = new WeakSet<object>()): T {
     if (value && typeof value === "object" && !Object.isFrozen(value) && !seen.has(value)) {
         seen.add(value);

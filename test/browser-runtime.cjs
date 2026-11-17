@@ -23,5 +23,50 @@ assert.equal(sandbox.Buffer, undefined);
     const request = await provider.buildRequest({ model: "test", messages: [message] }, false);
     assert(JSON.stringify(request.body).includes("browser document"));
   }
-  console.log("PASS: browser runtime and text attachments without Buffer or Node builtins");
+  const session = api.TreeSession.create("system");
+  session.addUser("recover in browser");
+  const run = session.trace.run("chat", session.currentTurnId);
+  const path = api.RunFromSession.open(session);
+  const point = {
+    ...api.captureRunFromPosition(path.snapshot()),
+    id: "browser-point", rootRunId: run.id, runId: run.id, turnId: run.turnId, phase: "model", tools: [],
+  };
+  path.close();
+  const store = new api.MemoryRunFromStore();
+  const lease = await store.acquire(session.id, null);
+  await store.write({ lease, expectedRevision: null, writeId: "browser-write", data: {
+    format: "agent-engine-run-from", version: 1, session: session.toJSON(),
+    tasks: [{ rootRunId: run.id, headPointId: point.id, points: [point] }],
+  } });
+  await store.release(lease);
+  const saved = await store.read(session.id);
+  const restored = api.restoreRunFromSaveData(JSON.parse(JSON.stringify(saved.data)), session.id);
+  const resumed = api.openRunFromRecovery(restored.session, restored.data.tasks[0].points[0]);
+  try {
+    assert.equal(resumed.history().at(-1).text, "recover in browser");
+  } finally {
+    resumed.close();
+  }
+  let requested = false;
+  let executionId;
+  const toolkit = new api.ToolKit().add(new api.Tool({
+    name: "lookup", description: "Look up a value", parameters: { type: "object" },
+    execute(_args, context) { executionId = context.toolExecutionId; return "browser tool result"; },
+  }));
+  const agent = new api.Agent({ mode: "agent", model: "test", toolkit, provider: {
+    async generate(request) {
+      if (!requested) {
+        requested = true;
+        return { message: api.Message.assistant([{ type: "tool_call", name: "lookup", toolCallId: "browser-call", arguments: "{}" }]) };
+      }
+      assert.equal(request.messages.at(-1).text, "browser tool result");
+      return { message: api.Message.assistant("browser answer") };
+    },
+  } });
+  const completed = await agent.runFrom({ from: { kind: "input", input: "browser question" } });
+  assert.equal(completed.message.text, "browser answer");
+  assert.equal(completed.recovery.phase, "closed");
+  assert(executionId);
+  assert.equal(agent.session.trace.records.tools[0].id, executionId);
+  console.log("PASS: browser runtime, text attachments, and runFrom without Buffer or Node builtins");
 })().catch(error => { console.error(error); process.exitCode = 1; });
