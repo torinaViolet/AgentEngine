@@ -1,7 +1,7 @@
 import { abortable, assert } from "../core/data";
 import { isJsonBody } from "./Provider";
-import type { Transport } from "./Provider";
-export const fetchTransport: Transport = request => {
+import type { HttpRequest } from "./Provider";
+export function fetchTransport(request: HttpRequest, redirect?: RequestRedirect): Promise<Response> {
     const headers = new Headers(request.headers);
     const json = isJsonBody(request.body);
     if (json && !headers.has("content-type")) headers.set("content-type", "application/json");
@@ -9,8 +9,9 @@ export const fetchTransport: Transport = request => {
     const body = json ? JSON.stringify(request.body) : request.body as BodyInit | undefined;
     const init: RequestInit & { duplex?: "half" } = { method: request.method, headers, body, signal: request.signal };
     if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) init.duplex = "half";
+    if (redirect !== undefined) init.redirect = redirect;
     return fetch(request.url, init);
-};
+}
 export interface SSEOptions {
     maxEventBytes?: number;
     /** Reports an explicit data: [DONE] marker, never a bare EOF; the marker is not yielded as JSON. */
@@ -105,5 +106,9 @@ export async function readResponseBytes(response: Response, signal?: AbortSignal
         const bytes = new Uint8Array(size); let offset = 0;
         for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
         return bytes;
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    } finally {
+        // A custom stream's cancellation hook may itself stall. Request cleanup without delaying the caller.
+        void reader.cancel().catch(() => {});
+        reader.releaseLock();
+    }
 }

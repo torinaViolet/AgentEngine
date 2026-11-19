@@ -16,6 +16,38 @@ assert.equal(sandbox.Buffer, undefined);
   }
   const audio = await new BrowserAudioProvider({ baseURL: "https://fake.test", transport: async () => new Response(new Uint8Array([1, 2])) }).generateAudio();
   assert.equal(audio.artifacts[0].source.bytes.length, 2);
+  const search = new api.TavilySearchProvider({
+    apiKey: "fixture-key",
+    transport: async request => {
+      assert.equal(request.url, "https://api.tavily.com/search");
+      assert.equal(request.purpose, "search");
+      assert.equal(request.body.query, "browser search");
+      return new Response(JSON.stringify({
+        results: [{ title: "Browser search result", url: "https://example.com/", content: "Example result" }],
+      }), { headers: { "content-type": "application/json" } });
+    },
+  });
+  assert.equal((await search.search({ query: "browser search" })).results[0].title, "Browser search result");
+  const youSearch = new api.YouComSearchProvider({
+    apiKey: "fixture-key",
+    transport: async request => {
+      assert.equal(request.headers["x-api-key"], "fixture-key");
+      assert.equal(request.body.query, "browser search");
+      return new Response(JSON.stringify({
+        results: { web: [{ title: "You.com result", url: "https://example.com/", snippets: ["Example result"] }] },
+      }));
+    },
+  });
+  assert.equal((await youSearch.search({ query: "browser search" })).results[0].snippet, "Example result");
+  const webPage = { url: "https://example.com/" };
+  for (const [Search, payload] of [
+    [api.BraveSearchProvider, { web: { results: [{ ...webPage, description: "Brave result" }] } }],
+    [api.BochaSearchProvider, { code: 200, data: { webPages: { value: [{ ...webPage, summary: "Bocha result" }] } } }],
+    [api.ExaSearchProvider, { results: [{ ...webPage, highlights: ["Exa result"] }] }],
+  ]) {
+    const search = new Search({ transport: async () => new Response(JSON.stringify(payload)) });
+    assert.equal((await search.search({ query: "browser search" })).results[0].url, webPage.url);
+  }
   assert(api.Message.assistant().addVideo("appfile://video").hasMedia);
   for (const Provider of [api.OpenAIProvider, api.AnthropicProvider, api.GeminiProvider]) {
     const provider = new Provider({ mediaResolver: resolver });
@@ -68,5 +100,5 @@ assert.equal(sandbox.Buffer, undefined);
   assert.equal(completed.recovery.phase, "closed");
   assert(executionId);
   assert.equal(agent.session.trace.records.tools[0].id, executionId);
-  console.log("PASS: browser runtime, text attachments, and runFrom without Buffer or Node builtins");
+  console.log("PASS: browser runtime, search, text attachments, and runFrom without Buffer or Node builtins");
 })().catch(error => { console.error(error); process.exitCode = 1; });

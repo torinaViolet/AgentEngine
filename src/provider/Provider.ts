@@ -75,7 +75,7 @@ export interface HttpRequest {
     stream: boolean;
     purpose?: RequestPurpose;
 }
-export type RequestPurpose = "chat" | "image" | "audio" | "video" | "embedding" | "models" | "custom";
+export type RequestPurpose = "chat" | "image" | "audio" | "video" | "embedding" | "models" | "search" | "custom";
 export interface ChatHttpRequest extends HttpRequest {
     method: "POST";
     body: Record<string, unknown>;

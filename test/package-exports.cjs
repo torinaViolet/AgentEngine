@@ -20,7 +20,7 @@ assert.equal(typeof root.supportsCapability, "function");
 assert(new root.OpenAIProvider() instanceof root.Provider);
 assert.equal(root.Session, undefined);
 assert.equal(root.Message.assistant("hello").children, undefined);
-for (const entry of ["agent", "generator", "provider", "message", "session", "tool", "prompt"]) {
+for (const entry of ["agent", "generator", "provider", "message", "session", "tool", "prompt", "search"]) {
   const subpath = require(`@notic/agent-engine/${entry}`);
   assert(Object.keys(subpath).length > 0, `Empty module: ${entry}`);
 }
@@ -29,6 +29,17 @@ assert.equal(typeof require("@notic/agent-engine/legacy/adapter").OpenAIAdapter,
 assert.equal(typeof root.BrowserMediaResolver, "function");
 assert.equal(root.DefaultMediaResolver, undefined);
 assert.equal(typeof nodeEntry.DefaultMediaResolver, "function");
+const searchEntry = require("@notic/agent-engine/search");
+const providerEntry = require("@notic/agent-engine/provider");
+for (const name of [
+  "SearchProvider", "SearchError", "BochaSearchProvider", "BraveSearchProvider", "ExaSearchProvider",
+  "TavilySearchProvider", "YouComSearchProvider",
+]) {
+  assert.equal(typeof root[name], "function");
+  assert.strictEqual(root[name], searchEntry[name]);
+  assert.strictEqual(root[name], providerEntry[name]);
+}
+assert.strictEqual(Object.getPrototypeOf(root.SearchProvider.prototype), root.Provider.prototype);
 
 const ts = require("typescript");
 const docs = readFileSync(resolve(__dirname, "../docs/API.md"), "utf8");
@@ -36,6 +47,9 @@ const runFromDocs = docs.match(/^### `runFrom\(\)`\r?\n([\s\S]*?)^## /m)?.[1];
 assert(runFromDocs, "Missing runFrom API section");
 const examples = Array.from(runFromDocs.matchAll(/^```ts\r?\n([\s\S]*?)^```/gm), match => match[1]);
 assert(examples.length, "Missing runFrom API examples");
+const searchDocs = readFileSync(resolve(__dirname, "../docs/SEARCH.md"), "utf8");
+const searchExamples = Array.from(searchDocs.matchAll(/^```ts\r?\n([\s\S]*?)^```/gm), match => match[1]);
+assert(searchExamples.length, "Missing search provider examples");
 const types = `
 import type {
   Agent, ContinueOptions, ResumeOptions,
@@ -49,7 +63,7 @@ const resumption: ResumeOptions = { persistInstruction: true };
 void agent.continue(continuation);
 void agent.resume(resumption);
 `;
-const sources = new Map([...examples, types].map((code, index) => [resolve(__dirname, `run-from-example-${index}.mts`), code]));
+const sources = new Map([...examples, types, ...searchExamples].map((code, index) => [resolve(__dirname, `api-example-${index}.mts`), code]));
 const options = {
   target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext, strict: true, skipLibCheck: true, noEmit: true,
 };
@@ -63,4 +77,4 @@ const program = ts.createProgram([...sources.keys()], options, host);
 const diagnostics = ts.getPreEmitDiagnostics(program);
 assert.equal(diagnostics.length, 0, ts.formatDiagnostics(diagnostics, host));
 
-console.log("PASS: runtime exports and runFrom API examples against published types");
+console.log("PASS: runtime exports and runFrom/search API examples against published types");

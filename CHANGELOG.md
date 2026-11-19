@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.0 - 2026-11-19
+
+- Add the `SearchProvider` HTTP base and the structural `WebSearchProvider` interface. Services share a result format with titles, URLs, and snippets. Agent tools can pass their cancellation signal through to search requests.
+- Add built-in search providers for You.com, Tavily, Brave Search, Bocha, and Exa. Import them from the package root, `@notic/agent-engine/provider`, or `@notic/agent-engine/search`. See the [search provider guide](docs/SEARCH.md) for setup and Agent tool examples.
+- Reuse compiled Ajv validators across equivalent tool schemas in a bounded cache. Repeated `Tool.define()` calls with the same schema can reuse validation while keeping tool definitions and errors separate.
+- Release the stream reader promptly when a binary request is cancelled, even if the source's cancellation hook stalls.
+
 ## 3.1.0 - 2026-11-17
 
 - Add `Agent.runFrom()` to start from user input, continue a selected reply, or resume an archived run. Configure prompt context, replay thinking from a reply or turn, and choose where to write each response.

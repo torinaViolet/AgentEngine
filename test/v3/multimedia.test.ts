@@ -140,11 +140,23 @@ describe("3.0 inheritable providers and independent media capabilities", () => {
     const failed = new ImageOnly({ baseURL: "https://gateway.test", transport: async () => json({ error: { message: "denied" } }, 403) });
     await assert.rejects(failed.generateImages({ model: "image", prompt: "hello" }), error => error instanceof ProviderRequestError && error.status === 403);
   });
-  it("enforces binary and SSE limits and cleans a blocked binary read on cancellation", async () => {
+  it("enforces binary and SSE limits and cleans a blocked binary read on cancellation", { timeout: 1000 }, async () => {
     let cancelled = false; const oversized = new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(5)); }, cancel() { cancelled = true; } }));
     await assert.rejects(readResponseBytes(oversized, undefined, 4), /maxBytes/); assert(cancelled); assert.equal(oversized.body!.locked, false);
-    const signal = new AbortController(); const blocked = new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array([1])); } }));
-    const pending = readResponseBytes(blocked, signal.signal); signal.abort(new DOMException("stop", "AbortError")); await assert.rejects(pending); assert.equal(blocked.body!.locked, false);
+    const controller = new AbortController();
+    let cancelledBlockedRead = false;
+    const blocked = new Response(new ReadableStream({
+      cancel() {
+        cancelledBlockedRead = true;
+        return new Promise<void>(() => {});
+      },
+    }));
+    const pending = readResponseBytes(blocked, controller.signal);
+    const reason = new DOMException("stop", "AbortError");
+    controller.abort(reason);
+    await assert.rejects(pending, error => error === reason);
+    assert(cancelledBlockedRead);
+    assert.equal(blocked.body!.locked, false);
     const events = new Response(`data: ${JSON.stringify({ text: "你好" })}\n\n`);
     await assert.rejects(async () => { for await (const _ of decodeSSE(events, undefined, { maxEventBytes: 8 })) {} }, /maxEventBytes/); assert.equal(events.body!.locked, false);
   });

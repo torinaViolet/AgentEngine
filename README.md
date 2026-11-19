@@ -5,7 +5,7 @@ AgentEngine 是一个模块化的 TypeScript Agent 框架。Message 负责内容
 3.0 根入口使用新的 API。原 2.x 实现保留在 `@notic/agent-engine/legacy`，详见 [迁移说明](./docs/MIGRATION-3.0.md)。
 
 ```sh
-npm install @notic/agent-engine@^3.1.0
+npm install @notic/agent-engine@^3.2.0
 ```
 
 ```ts
@@ -38,6 +38,7 @@ console.log(result.message?.text, result.usage);
 | AgentSession | 一次用户交互作为一轮，轮内包含多个模型和工具步骤 |
 | PromptBuilder | 临时注入、异步转换、来源追踪、不消耗寿命的预览 |
 | Provider / 能力接口 | 可继承 HTTP 基类，聊天、图片、音频、视频、向量能力独立扩展 |
+| SearchProvider | 内置 You.com、Tavily、Brave、博查和 Exa 联网搜索，支持接入自定义服务 |
 | Generator | 单次模型调用；不写 Session，不执行工具 |
 | ToolKit / ToolExecutor | JSON Schema 校验、动态工具、授权、人工审批、取消与超时 |
 | Agent | chat、run、continue、resume、步骤预算、提交与执行记录 |
@@ -83,6 +84,7 @@ OpenAI 兼容流默认接受有效助手响应后的 `[DONE]`，兼容省略 fin
 - [API 与使用示例](./docs/API.md)
 - [runFrom 中断接续与存档示例](./docs/API.md#runfrom)
 - [Provider 继承与多媒体](./docs/MULTIMEDIA-3.0.md)
+- [联网搜索及自定义搜索服务](./docs/SEARCH.md)
 - [CE 反馈落实与接入契约](./docs/CE-FEEDBACK-3.0.md)
 - [3.0.2 缺陷修补与验证](./docs/FIXES-3.0.2.md)
 - [2.x → 3.0 迁移](./docs/MIGRATION-3.0.md)
@@ -99,3 +101,7 @@ npm run build
 ```
 
 测试覆盖新 API、旧版兼容层、合成 HTTP/SSE、深树导入导出、审批、取消、续写、恢复及冲突；同时检查浏览器构建、无 Buffer 的附件处理和包导出。默认不调用真实模型。demo/battle 和 demo/editor 暂时使用 legacy 入口。
+
+## 联网搜索
+
+内置搜索 Provider 可从包根入口、`/provider` 或 `/search` 导入。传入对应服务的 API 密钥后可直接查询，也可通过 `ToolKit` 注册为 Agent 工具。业务可以继承 `SearchProvider` 或实现 `WebSearchProvider` 接入其他服务。[搜索接入文档](./docs/SEARCH.md)

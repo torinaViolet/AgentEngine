@@ -99,6 +99,8 @@ trace.records 返回冻结副本；trace.usage(runId?) 按步骤累计用量。�
 
 Provider 是可继承基类；聊天契约为 ChatProvider，Agent/Generator 接受结构化实现。ImageProvider、AudioProvider、VideoProvider、EmbeddingProvider 为独立能力契约，可由业务继承 Provider 或现有厂商 Provider 实现。完整接口、任务语义与示例见 [多媒体与继承](./MULTIMEDIA-3.0.md)。EmbeddingProvider 当前只提供契约，没有内置厂商向量协议。
 
+`SearchProvider` 复用同一 HTTP 基类。内置 `YouComSearchProvider`、`TavilySearchProvider`、`BraveSearchProvider`、`BochaSearchProvider` 和 `ExaSearchProvider`。业务也可实现 `WebSearchProvider`。[联网搜索](./SEARCH.md)
+
 ```ts
 import { OpenAIProvider, OpenAIResponsesProvider, AnthropicProvider, GeminiProvider } from "@notic/agent-engine";
 const provider = new OpenAIProvider({ apiKey: "key", baseURL: "https://your-proxy/v1" });
@@ -121,7 +123,7 @@ generation 字段：temperature、topP、topK、maxOutputTokens、stop、frequen
 
 不支持或统一/原生冲突的参数会报错；具体模型可能进一步限制取值。Anthropic 未指定输出上限时使用 4096。providerOptions 是平台扩展，不配置运行超时、审批或上下文；不能覆盖 model/messages/input/contents/tools/stream/system。框架不会自动重试模型请求。
 
-transport 接收 `{url,method,headers,body?,signal,stream,purpose?}` 并返回标准 Response，支持 GET/POST/PUT/PATCH/DELETE 和 JSON、multipart、二进制 body。stream 始终为显式 boolean，内置聊天请求的 purpose 为 chat；子类可设置 image/audio/video/embedding/models/custom，未指定时基类采用 custom。这些字段是传输描述，不写入请求 body。3.0.1 起可用 Agent / Generator 的 requestTimeoutMs 限制单次完整模型请求，超时通过 signal 取消 transport，与 execution.timeoutMs 的整次运行预算分别处理。
+transport 接收 `{url,method,headers,body?,signal,stream,purpose?}` 并返回标准 Response，支持 GET/POST/PUT/PATCH/DELETE 和 JSON、multipart、二进制 body。stream 始终为显式 boolean，内置聊天请求的 purpose 为 chat。子类可设置 image/audio/video/embedding/models/search/custom，未指定时基类采用 custom。这些字段是传输描述，不写入请求 body。3.0.1 起可用 Agent / Generator 的 requestTimeoutMs 限制单次完整模型请求，超时通过 signal 取消 transport，与 execution.timeoutMs 的整次运行预算分别处理。
 
 业务可桥接代理/Tauri；流式 Response 的 body 需提供 Web ReadableStream。mediaResolver.resolve(url) 返回 `{base64,mimeType}`，可处理业务附件地址。浏览器默认 BrowserMediaResolver，本地文件解析器从 /node 导入 DefaultMediaResolver。
 
@@ -183,6 +185,8 @@ const outcome = await executor.execute(toolCall, { signal: controller.signal });
 ```
 
 JSON Schema 支持 draft-07 和显式声明 draft-2020-12；参数校验后才审批。Tool.validate、definition、execute 可单独使用；直接 Tool.execute 不经过审批，完整入口为 Executor.execute。
+
+`Tool.define` 按参数 Schema 内容和草案版本复用已编译的校验器。缓存最多保留最近使用的 128 项，每个工具各自绑定执行函数和审批配置。
 
 ToolKit 提供 add/get/has/size/enable/disable/isEnabled/definitions。禁用工具既不对模型可见，也不能执行；通过审批后再次检查启用状态。addMCP 接受 listTools/callTool 结构化客户端，无需框架依赖 MCP SDK，业务负责连接/关闭。
 

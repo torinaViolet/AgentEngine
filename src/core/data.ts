@@ -2,8 +2,10 @@
 export function copy<T>(value: T): T {
     return structuredClone(value);
 }
-export function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown, { strict = false }: { strict?: boolean } = {}): string {
+    if (strict) assertJson(value);
     return JSON.stringify(value, (_key, item: unknown) => {
+        if (strict) assert(item !== undefined, "Undefined is not a JSON value");
         if (!item || typeof item !== "object" || Array.isArray(item)) return item;
         const record = item as Record<string, unknown>;
         return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
